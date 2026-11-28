@@ -1,0 +1,678 @@
+# -*- coding: utf-8 -*-
+# Mechanical (ACT / IronPython): Cyclic Couple - TEK TOOL, iki mod (sekme).
+#   Sekme 1 "Coklu NS"      : her NS = bir couple bolgesi (iki kesim yuzeyi ayni NS'de).
+#   Sekme 2 "Master / Slave": tek master + tek slave -> tek global CPCYC.
+# Ortak: silindirik CS + aci + tolerans; APDL uretimi + onizleme grafigi + Command Snippet gomme.
+# Onizleme SOLVE GEREKTIRMEZ (mesh koordinatlari): dugumu aci kadar (+/-) dondurup en yakin
+# esini RAMPALI/tolerans icinde arar; eslesmeyen (free) ve coklu-bagli dugumleri cizer.
+#
+# Dogrulanacak API: c.CoordinateSystemID, c.Origin, c.ZAxis,
+#   analysis.MeshData / NodeById, ns.Location.Ids (nodal NS).
+import clr
+import re
+clr.AddReference("System.Windows.Forms")
+clr.AddReference("System.Drawing")
+from System.Windows.Forms import (Form, Button, Label, TextBox, ComboBox, ComboBoxStyle,
+                                  CheckedListBox, CheckState, GroupBox, Panel, TabControl, TabPage,
+                                  FormBorderStyle, BorderStyle, FlatStyle, ScrollBars, ControlStyles,
+                                  MouseButtons, FormStartPosition, AnchorStyles, DialogResult,
+                                  MessageBox, MessageBoxButtons, MessageBoxIcon)
+from System.Drawing import (Point, Size, Color, Font, FontStyle, Bitmap, Graphics, Icon, PointF,
+                            Pen, SolidBrush, Rectangle, RectangleF, StringFormat, StringAlignment)
+from System.Drawing.Drawing2D import SmoothingMode, GraphicsPath, FillMode
+from System import Array
+import math
+
+ACCENT = Color.FromArgb(0, 120, 215)
+MUTED = Color.FromArgb(105, 105, 115)
+DARK = Color.FromArgb(35, 35, 40)
+ERR = Color.FromArgb(200, 40, 40)
+WARN = Color.FromArgb(220, 140, 0)
+OK = Color.FromArgb(30, 140, 60)
+GREEN = Color.FromArgb(30, 150, 70)
+RED = Color.FromArgb(210, 45, 45)
+ORANGE = Color.FromArgb(235, 140, 0)
+F = Font("Segoe UI", 9.0)
+FB = Font("Segoe UI", 9.0, FontStyle.Bold)
+FM = Font("Consolas", 8.5)
+
+STEPS = 10
+
+
+# ---------------- APDL ----------------
+def sanitize(name):
+    s = name.upper()
+    s = re.sub(r"[^A-Z0-9_]", "_", s)
+    if not s or not re.match(r"[A-Z_]", s[0]):
+        s = "C_" + s
+    return s[:32]
+
+
+def build_multi(names, csid, ang):
+    cn = [sanitize(n) for n in names]
+    L = [u"/Prep7", u"", u"!!! AUTO-GENERATED - Cyclic Couple (coklu NS)",
+         u"ANGLE=%g" % ang, u"CSYS,%d" % csid, u"",
+         u"NREG=%d" % len(cn), u"*DIM,CPNAME,STRING,32,NREG"]
+    for i, c in enumerate(cn):
+        L.append(u"CPNAME(1,%d)='%s'" % (i + 1, c))
+    L += [u"", u"*DO,K,1,NREG                       ! her named selection = bir couple bolgesi",
+          u"CMSEL,S,%CPNAME(1,K)%", u"*GET,NSET,NODE,0,COUNT", u"*IF,NSET,EQ,0,CYCLE",
+          u"NROTAT,ALL", u"*DO,J,1,%d" % STEPS, u"NSEL,U,CP,,ALL", u"*GET,FREE_NODES,NODE,,COUN",
+          u"*IF,FREE_NODES,EQ,0,EXIT", u"CPCYC,ALL,0.1*J,%d,0,ANGLE" % csid, u"NSEL,U,CP,,ALL",
+          u"*GET,FREE_NODES,NODE,,COUN", u"*IF,FREE_NODES,EQ,0,EXIT", u"*ENDDO", u"*ENDDO", u"",
+          u"!COUPLING CHECK", u"CMSEL,NONE", u"*DO,K,1,NREG", u"CMSEL,A,%CPNAME(1,K)%", u"*ENDDO",
+          u"NSEL,U,CP,,ALL", u"*GET,MY_FREE_NODES,NODE,0,COUNT", u"MY_COUPLE=0",
+          u"*IF,MY_FREE_NODES,EQ,0,THEN", u"MY_COUPLE=1", u"*ENDIF", u"", u"CSYS,0", u"ALLS", u"/SOLU"]
+    return u"\n".join(L)
+
+
+def build_ms(master, slave, csid, ang):
+    m, s = sanitize(master), sanitize(slave)
+    L = [u"/Prep7", u"", u"!!! AUTO-GENERATED - Cyclic Couple (Master/Slave)",
+         u"ANGLE=%g" % ang, u"CSYS,%d" % csid, u"",
+         u"CMSEL,S,%s" % m, u"CMSEL,A,%s" % s, u"*GET,NSET,NODE,0,COUNT",
+         u"*IF,NSET,EQ,0,THEN", u"  /COM,*** ERROR: master/slave bos. ***", u"  *GO,:THEEND", u"*ENDIF",
+         u"NROTAT,ALL", u"*DO,J,1,%d                           ! tolerans 0.1 -> 1.0 mm" % STEPS,
+         u"NSEL,U,CP,,ALL", u"*GET,FREE_NODES,NODE,,COUN", u"*IF,FREE_NODES,EQ,0,EXIT",
+         u"CPCYC,ALL,0.1*J,%d,0,ANGLE" % csid, u"NSEL,U,CP,,ALL", u"*GET,FREE_NODES,NODE,,COUN",
+         u"*IF,FREE_NODES,EQ,0,EXIT", u"*ENDDO", u"", u"!COUPLING CHECK",
+         u"CMSEL,S,%s" % m, u"CMSEL,A,%s" % s, u"NSEL,U,CP,,ALL", u"*GET,MY_FREE_NODES,NODE,0,COUNT",
+         u"MY_COUPLE=0", u"*IF,MY_FREE_NODES,EQ,0,THEN", u"MY_COUPLE=1", u"*ENDIF", u"",
+         u":THEEND", u"CSYS,0", u"ALLS", u"/SOLU"]
+    return u"\n".join(L)
+
+
+# ---------------- yardimcilar ----------------
+def num(v):
+    try:
+        return float(v)
+    except:
+        pass
+    try:
+        return float(v.Value)
+    except:
+        return float(v.Magnitude)
+
+
+def vec3(obj):
+    return (num(obj[0]), num(obj[1]), num(obj[2]))
+
+
+def make_icon():
+    bmp = Bitmap(32, 32)
+    g = Graphics.FromImage(bmp)
+    g.SmoothingMode = SmoothingMode.AntiAlias
+    g.Clear(Color.Transparent)
+    N, R, r, t1, t2 = 8, 14.0, 10.5, 0.42 * math.pi / 8, 0.62 * math.pi / 8
+    path = GraphicsPath(FillMode.Alternate)
+    pts = []
+    for i in range(N):
+        a = 2 * math.pi * i / N
+        for rad, ang in ((r, a - t2), (R, a - t1), (R, a + t1), (r, a + t2)):
+            pts.append(PointF(16 + rad * math.cos(ang), 16 + rad * math.sin(ang)))
+    path.AddPolygon(Array[PointF](pts))
+    path.AddEllipse(11.5, 11.5, 9.0, 9.0)
+    g.FillPath(SolidBrush(ACCENT), path)
+    g.Dispose()
+    return Icon.FromHandle(bmp.GetHicon())
+
+
+def label(parent, text, x, y, w, h, font=F, color=DARK):
+    l = Label(); l.Text = text; l.Location = Point(x, y); l.Size = Size(w, h)
+    l.Font = font; l.ForeColor = color; parent.Controls.Add(l); return l
+
+
+def button(parent, text, x, y, w, primary=False):
+    b = Button(); b.Text = text; b.Font = FB; b.FlatStyle = FlatStyle.Flat
+    if primary:
+        b.FlatAppearance.BorderSize = 0; b.BackColor, b.ForeColor = ACCENT, Color.White
+    else:
+        b.BackColor, b.ForeColor = Color.White, ACCENT
+    b.Location = Point(x, y); b.Size = Size(w, 30); parent.Controls.Add(b); return b
+
+
+def combo(parent, x, y, w):
+    cb = ComboBox(); cb.Font = F; cb.DropDownStyle = ComboBoxStyle.DropDownList
+    cb.Location = Point(x, y); cb.Size = Size(w, 24); parent.Controls.Add(cb); return cb
+
+
+def textbox(parent, x, y, w, val):
+    t = TextBox(); t.Font = F; t.Location = Point(x, y); t.Size = Size(w, 24); t.Text = val
+    parent.Controls.Add(t); return t
+
+
+def nice_step(span, n=5):
+    raw = span / float(n)
+    mag = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1.0
+    for m in (1, 2, 2.5, 5, 10):
+        if raw <= m * mag:
+            return m * mag
+    return mag
+
+
+HINT = u"Tekerlek: zoom  •  Sürükle: kaydır  •  Çift tık: sıfırla"
+
+
+class Canvas(Panel):
+    def __init__(self):
+        self.DoubleBuffered = True
+        self.ResizeRedraw = True
+        self.BackColor = Color.White
+        self.BorderStyle = BorderStyle.FixedSingle
+        self.txt = SolidBrush(DARK); self.muted = SolidBrush(MUTED)
+        self.tagbg = SolidBrush(Color.FromArgb(225, 255, 255, 255))
+        self.pts = []
+        self.inv = None
+        self.zoom, self.pan, self.drag = 1.0, (0.0, 0.0), None
+        self.SetStyle(ControlStyles.Selectable, True)
+        self.Paint += self.on_paint
+        self.MouseEnter += lambda s_, e: self.Focus()
+        self.MouseDown += self.on_down
+        self.MouseMove += self.on_move
+        self.MouseUp += self.on_up
+        self.MouseWheel += self.on_wheel
+
+    def set(self, pts):
+        self.pts = pts; self.zoom, self.pan = 1.0, (0.0, 0.0); self.Invalidate()
+
+    def on_down(self, s, e):
+        if not self.pts or not self.inv or e.Button != MouseButtons.Left:
+            return
+        self.Focus()
+        if e.Clicks == 2:
+            self.drag = None; self.zoom, self.pan = 1.0, (0.0, 0.0); self.Invalidate(); return
+        self.drag = (e.X, e.Y, self.pan)
+
+    def on_move(self, s, e):
+        if not self.drag:
+            return
+        x0, y0, p0 = self.drag; sx, sy = self.inv[4], self.inv[5]
+        self.pan = (p0[0] - (e.X - x0) / sx, p0[1] + (e.Y - y0) / sy); self.Invalidate()
+
+    def on_up(self, s, e):
+        self.drag = None
+
+    def on_wheel(self, s, e):
+        if not self.pts or not self.inv:
+            return
+        ox, oy, cx, cy, sx, sy = self.inv
+        u, v = cx + (e.X - ox) / sx, cy - (e.Y - oy) / sy
+        z = max(0.2, min(500.0, self.zoom * (1.25 if e.Delta > 0 else 0.8)))
+        if z == self.zoom:
+            return
+        k = z / self.zoom
+        self.pan = (self.pan[0] + (u - (e.X - ox) / (sx * k) - cx),
+                    self.pan[1] + (v + (e.Y - oy) / (sy * k) - cy))
+        self.zoom = z; self.Invalidate()
+
+    def on_paint(self, s, e):
+        g = e.Graphics
+        w, h = self.ClientSize.Width, self.ClientSize.Height
+        if not self.pts:
+            sf = StringFormat(); sf.Alignment = sf.LineAlignment = StringAlignment.Center
+            g.DrawString(u"'Göster' ile couple önizlemesi", F, self.muted, RectangleF(0, 0, w, h), sf)
+            return
+        L, T, W, H = 64, 16, w - 64 - 20, h - 16 - 46
+        if W < 50 or H < 50:
+            return
+        xs = [p[0] for p in self.pts]; ys = [p[1] for p in self.pts]
+        xmin, xmax = min(xs), max(xs); ymin, ymax = min(ys), max(ys)
+        if xmax - xmin < 1e-9:
+            xmin -= 1; xmax += 1
+        if ymax - ymin < 1e-9:
+            ymin -= 1; ymax += 1
+        mx = (xmax - xmin) * 0.06; my = (ymax - ymin) * 0.08
+        xmin -= mx; xmax += mx; ymin -= my; ymax += my
+        spanx, spany = xmax - xmin, ymax - ymin
+        cx, cy = (xmin + xmax) / 2.0 + self.pan[0], (ymin + ymax) / 2.0 + self.pan[1]
+        sx, sy = W / spanx * self.zoom, H / spany * self.zoom
+        ox, oy = L + W / 2.0, T + H / 2.0
+        self.inv = (ox, oy, cx, cy, sx, sy)
+        def X(x): return float(ox + (x - cx) * sx)
+        def Y(y): return float(oy - (y - cy) * sy)
+        x_lo, x_hi = cx - W / 2.0 / sx, cx + W / 2.0 / sx
+        y_lo, y_hi = cy - H / 2.0 / sy, cy + H / 2.0 / sy
+        gpen = Pen(Color.FromArgb(234, 234, 240), 1.0)
+        stx, sty = nice_step(x_hi - x_lo), nice_step(y_hi - y_lo)
+        k = int(math.ceil(x_lo / stx))
+        while k * stx <= x_hi:
+            xx = X(k * stx); g.DrawLine(gpen, xx, float(T), xx, float(T + H))
+            lbl = "%g" % round(k * stx, 9)
+            g.DrawString(lbl, F, self.txt, xx - g.MeasureString(lbl, F).Width / 2, float(T + H + 4)); k += 1
+        k = int(math.ceil(y_lo / sty))
+        while k * sty <= y_hi:
+            yy = Y(k * sty); g.DrawLine(gpen, float(L), yy, float(L + W), yy)
+            lbl = "%g" % round(k * sty, 9)
+            g.DrawString(lbl, F, self.txt, float(L - g.MeasureString(lbl, F).Width - 4), yy - 8); k += 1
+        gpen.Dispose()
+        g.DrawString(u"Eksenel z", FB, self.txt, float(L + W / 2.0 - 25), float(T + H + 22))
+        g.DrawString(u"Radyal r", FB, self.txt, 6.0, 2.0)
+        g.SmoothingMode = SmoothingMode.AntiAlias
+        g.SetClip(Rectangle(L, T, W, H))
+        for z, r, col in self.pts:
+            br = SolidBrush(col); g.FillEllipse(br, X(z) - 3.0, Y(r) - 3.0, 6.0, 6.0); br.Dispose()
+        g.ResetClip()
+        border = Pen(MUTED, 1.0); g.DrawRectangle(border, L, T, W, H); border.Dispose()
+        sz = g.MeasureString(HINT, F)
+        g.FillRectangle(self.tagbg, float(L + W - sz.Width - 10), float(T + 6), float(sz.Width + 6), float(sz.Height + 2))
+        g.DrawString(HINT, F, self.muted, float(L + W - sz.Width - 8), float(T + 8))
+
+
+# ---------------- geometri (dondurme + r,z) ----------------
+def make_rot(O, A, ca):
+    def cross(u, v):
+        return (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+
+    def rot(p, s):
+        v = (p[0] - O[0], p[1] - O[1], p[2] - O[2])
+        d = v[0] * A[0] + v[1] * A[1] + v[2] * A[2]
+        vp = (A[0] * d, A[1] * d, A[2] * d)
+        vt = (v[0] - vp[0], v[1] - vp[1], v[2] - vp[2])
+        w = cross(A, vt)
+        return (O[0] + vp[0] + vt[0] * ca + w[0] * s,
+                O[1] + vp[1] + vt[1] * ca + w[1] * s,
+                O[2] + vp[2] + vt[2] * ca + w[2] * s)
+
+    def zr(p):
+        v = (p[0] - O[0], p[1] - O[1], p[2] - O[2])
+        z = v[0] * A[0] + v[1] * A[1] + v[2] * A[2]
+        vp = (A[0] * z, A[1] * z, A[2] * z)
+        vt = (v[0] - vp[0], v[1] - vp[1], v[2] - vp[2])
+        return z, math.sqrt(vt[0] ** 2 + vt[1] ** 2 + vt[2] ** 2)
+    return rot, zr
+
+
+# ---------------- Ana form ----------------
+class CoupleForm(Form):
+    def __init__(self):
+        self.Text = u"Cyclic Couple"
+        self.Icon = make_icon()
+        self.ClientSize = Size(1020, 610)
+        self.MinimumSize = Size(1020, 610)
+        self.FormBorderStyle = FormBorderStyle.Sizable
+        self.StartPosition = FormStartPosition.CenterScreen
+        self.BackColor = Color.FromArgb(245, 246, 248)
+        self.Font = F
+        self.ns_all = []
+        self.disp = []
+        self.checked = set()
+        self.cs_list = []
+
+        LW = 480
+        # --- sekmeler (giris modu) ---
+        self.tabs = TabControl()
+        self.tabs.Font = F
+        self.tabs.Location = Point(12, 10)
+        self.tabs.Size = Size(LW, 210)
+        self.Controls.Add(self.tabs)
+
+        tp1 = TabPage(u"Çoklu NS"); tp1.BackColor = self.BackColor
+        self.tabs.TabPages.Add(tp1)
+        label(tp1, u"Named Selection'lar (filtre + çoklu seçim)", 12, 8, 360, 18, F, MUTED)
+        self.txtFilter = TextBox()
+        self.txtFilter.Font = F; self.txtFilter.Location = Point(12, 28); self.txtFilter.Size = Size(292, 24)
+        self.txtFilter.TextChanged += lambda s_, e: self.apply_filter()
+        tp1.Controls.Add(self.txtFilter)
+        self.clbNS = CheckedListBox()
+        self.clbNS.Font = F; self.clbNS.Location = Point(12, 56); self.clbNS.Size = Size(292, 110)
+        self.clbNS.CheckOnClick = True; self.clbNS.ItemCheck += self.on_item_check
+        tp1.Controls.Add(self.clbNS)
+        button(tp1, u"Yenile", 314, 28, 148).Click += lambda s_, e: self.reload()
+        button(tp1, u"Tümünü seç", 314, 64, 148).Click += lambda s_, e: self.check_all(True)
+        button(tp1, u"Seçimi temizle", 314, 100, 148).Click += lambda s_, e: self.check_all(False)
+
+        tp2 = TabPage(u"Master / Slave"); tp2.BackColor = self.BackColor
+        self.tabs.TabPages.Add(tp2)
+        label(tp2, u"Master named selection", 12, 12, 220, 18, F, MUTED)
+        self.cmbM = combo(tp2, 12, 32, 300)
+        label(tp2, u"Slave named selection", 12, 66, 220, 18, F, MUTED)
+        self.cmbS = combo(tp2, 12, 86, 300)
+        button(tp2, u"Yenile", 322, 31, 140).Click += lambda s_, e: self.reload()
+
+        # --- ortak girdi ---
+        gc = GroupBox(); gc.Text = u"Ortak girdi"; gc.Font = FB
+        gc.Location = Point(12, 226); gc.Size = Size(LW, 96)
+        self.Controls.Add(gc)
+        label(gc, u"Koordinat sistemi (silindirik)", 12, 20, 240, 18, F, MUTED)
+        self.cmbCS = combo(gc, 12, 40, 300)
+        label(gc, u"Açı [°]", 322, 20, 60, 18, F, MUTED)
+        self.txtA = textbox(gc, 322, 40, 140, "30")
+        label(gc, u"Tolerans [model birimi]", 12, 68, 180, 18, F, MUTED)
+        self.txtTol = textbox(gc, 196, 66, 116, "0.5")
+
+        # --- APDL ---
+        gp = GroupBox(); gp.Text = u"Üretilen APDL (Command Snippet)"; gp.Font = FB
+        gp.Location = Point(12, 328); gp.Size = Size(LW, 232)
+        gp.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left
+        self.Controls.Add(gp)
+        self.box = TextBox(); self.box.Font = FM; self.box.Multiline = True; self.box.ReadOnly = True
+        self.box.ScrollBars = ScrollBars.Both; self.box.WordWrap = False
+        self.box.Location = Point(12, 24); self.box.Size = Size(LW - 24, 162)
+        self.box.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+        gp.Controls.Add(self.box)
+        button(gp, u"Önizle (APDL)", 12, 194, 130).Click += lambda s_, e: self.preview()
+        button(gp, u"Göster (grafik)", 148, 194, 130).Click += lambda s_, e: self.show_graph()
+        button(gp, u"Command Snippet göm", 284, 194, 170, primary=True).Click += self.embed
+
+        # --- sag: teshis + grafik ---
+        self.lblDiag = label(self, u"Mod seç, girdileri doldur, 'Göster'e bas.",
+                             LW + 24, 12, self.ClientSize.Width - LW - 36, 56, FB, MUTED)
+        self.lblDiag.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        self.canvas = Canvas()
+        self.canvas.Location = Point(LW + 24, 72)
+        self.canvas.Size = Size(self.ClientSize.Width - LW - 36, self.ClientSize.Height - 72 - 44)
+        self.canvas.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+        self.Controls.Add(self.canvas)
+        self.lblLegend = label(self, u"", LW + 24, self.ClientSize.Height - 36,
+                               self.ClientSize.Width - LW - 36, 28, F, MUTED)
+        self.lblLegend.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+        self.lblStatus = label(self, u"Hazır", 12, 568, LW, 28, F, MUTED)
+        self.lblStatus.Anchor = AnchorStyles.Bottom | AnchorStyles.Left
+        self.reload()
+
+    def status(self, t, c):
+        self.lblStatus.Text = t; self.lblStatus.ForeColor = c
+
+    def model(self):
+        return ExtAPI.DataModel.Project.Model
+
+    def is_ms(self):
+        return self.tabs.SelectedIndex == 1
+
+    # ---- listeler ----
+    def reload(self):
+        self.cmbCS.Items.Clear(); self.cmbM.Items.Clear(); self.cmbS.Items.Clear()
+        self.ns_all = []; self.cs_list = []; self.checked = set()
+        try:
+            m = self.model()
+            for n in m.NamedSelections.Children:
+                self.ns_all.append((n.Name, n))
+                self.cmbM.Items.Add(n.Name); self.cmbS.Items.Add(n.Name)
+            for c in m.CoordinateSystems.Children:
+                try:
+                    typ = str(c.CoordinateSystemType)
+                except:
+                    typ = u"?"
+                if typ != u"Cylindrical":
+                    continue
+                try:
+                    cid = c.CoordinateSystemID
+                except:
+                    cid = -1
+                self.cs_list.append((c.Name, cid, typ, c))
+                self.cmbCS.Items.Add(u"%s  (CS %s)" % (c.Name, cid))
+            if self.cmbCS.Items.Count:
+                self.cmbCS.SelectedIndex = 0
+            if self.cmbM.Items.Count:
+                self.cmbM.SelectedIndex = 0
+            if self.cmbS.Items.Count > 1:
+                self.cmbS.SelectedIndex = 1
+            elif self.cmbS.Items.Count:
+                self.cmbS.SelectedIndex = 0
+            self.apply_filter()
+            self.status(u"%d named selection, %d silindirik CS." %
+                        (len(self.ns_all), len(self.cs_list)), MUTED if self.cs_list else ERR)
+        except Exception as ex:
+            self.status(u"Model okunamadı: %s" % ex, ERR)
+
+    def apply_filter(self):
+        q = self.txtFilter.Text.strip().lower()
+        self._building = True
+        self.clbNS.Items.Clear(); self.disp = []
+        for name, obj in self.ns_all:
+            if q and q not in name.lower():
+                continue
+            self.disp.append(name)
+            idx = self.clbNS.Items.Add(name)
+            self.clbNS.SetItemChecked(idx, name in self.checked)
+        self._building = False
+
+    def on_item_check(self, sender, e):
+        if getattr(self, "_building", False):
+            return
+        name = self.disp[e.Index]
+        if e.NewValue == CheckState.Checked:
+            self.checked.add(name)
+        else:
+            self.checked.discard(name)
+
+    def check_all(self, val):
+        for name in self.disp:
+            if val:
+                self.checked.add(name)
+            else:
+                self.checked.discard(name)
+        self.apply_filter()
+
+    def checked_ns(self):
+        return [(n, o) for n, o in self.ns_all if n in self.checked]
+
+    # ---- ortak dogrulama ----
+    def common(self):
+        jc = self.cmbCS.SelectedIndex
+        if jc < 0:
+            return None, u"Silindirik CS seçin."
+        try:
+            ang = float(self.txtA.Text.strip().replace(",", "."))
+        except:
+            return None, u"Geçerli açı girin."
+        csn, cid, typ, cso = self.cs_list[jc]
+        if cid is None or cid < 0:
+            return None, u"CS solver numarası yok (solve/refresh)."
+        return {"cs": csn, "csid": cid, "cso": cso, "ang": ang}, None
+
+    def collect(self):
+        c, err = self.common()
+        if err:
+            return None, err
+        if self.is_ms():
+            im, isl = self.cmbM.SelectedIndex, self.cmbS.SelectedIndex
+            if im < 0 or isl < 0:
+                return None, u"Master ve slave seçin."
+            if im == isl:
+                return None, u"Master ve slave farklı olmalı."
+            c["mode"] = "ms"
+            c["mn"], c["mo"] = self.ns_all[im]
+            c["sn"], c["so"] = self.ns_all[isl]
+        else:
+            ns = self.checked_ns()
+            if not ns:
+                return None, u"En az bir named selection seçin."
+            c["mode"] = "multi"
+            c["ns"] = ns
+        return c, None
+
+    def macro_text(self, r):
+        if r["mode"] == "ms":
+            return build_ms(r["mn"], r["sn"], r["csid"], r["ang"])
+        return build_multi([n for n, o in r["ns"]], r["csid"], r["ang"])
+
+    def preview(self):
+        r, err = self.collect()
+        if err:
+            self.status(err, ERR); return
+        self.box.Text = self.macro_text(r).replace(u"\n", u"\r\n")
+        self.status(u"Önizleme hazır (%s)." % (u"master/slave" if r["mode"] == "ms" else u"%d bölge" % len(r["ns"])), OK)
+
+    def embed(self, sender, e):
+        r, err = self.collect()
+        if err:
+            self.status(err, ERR); return
+        info = (u"Master: %s\nSlave: %s" % (r["mn"], r["sn"]) if r["mode"] == "ms"
+                else u"%d bölge" % len(r["ns"]))
+        if MessageBox.Show(u"Command Snippet eklensin mi?\n%s\nCS: %s (%d)\nAçı: %g°"
+                           % (info, r["cs"], r["csid"], r["ang"]), u"Göm",
+                           MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes:
+            return
+        try:
+            mac = self.macro_text(r)
+            cmd = self.model().Analyses[0].AddCommandSnippet()
+            cmd.Name = u"Cyclic Couple (auto)"
+            cmd.Input = mac
+            self.box.Text = mac.replace(u"\n", u"\r\n")
+            self.status(u"Eklendi: Environment → 'Cyclic Couple (auto)'.", OK)
+        except Exception as ex:
+            self.status(u"Hata: %s" % ex, ERR)
+
+    # ---- mesh koordinatlari ----
+    def node_coords(self, nsobj):
+        try:
+            ids = list(nsobj.Location.Ids)
+        except Exception as ex:
+            raise Exception(u"NS düğüm ID'leri alınamadı (nodal NS): %s" % ex)
+        mesh = self.model().Analyses[0].MeshData
+        out = {}
+        for nid in ids:
+            try:
+                nd = mesh.NodeById(nid)
+                out[nid] = (nd.X, nd.Y, nd.Z)
+            except:
+                pass
+        return out
+
+    # ---- onizleme ----
+    def show_graph(self):
+        r, err = self.collect()
+        if err:
+            self.status(err, ERR); return
+        try:
+            tol = float(self.txtTol.Text.strip().replace(",", "."))
+        except:
+            self.status(u"Geçerli tolerans girin.", ERR); return
+        try:
+            O = vec3(r["cso"].Origin); A = vec3(r["cso"].ZAxis)
+        except Exception as ex:
+            self.status(u"CS okunamadı: %s" % ex, ERR); return
+        an = math.sqrt(A[0] ** 2 + A[1] ** 2 + A[2] ** 2)
+        if an < 1e-12:
+            self.status(u"CS ekseni okunamadı.", ERR); return
+        A = (A[0] / an, A[1] / an, A[2] / an)
+        ca = math.cos(math.radians(r["ang"])); sa = math.sin(math.radians(r["ang"]))
+        rot, zr = make_rot(O, A, ca)
+        if r["mode"] == "ms":
+            self._graph_ms(r, tol, rot, zr, sa)
+        else:
+            self._graph_multi(r, tol, rot, zr, sa)
+
+    def _pair(self, src, dst, rot, zr, sa, tol):
+        """src dugumlerini +/-aci dondurup dst'de en yakin esi bul. En cok eslesen yon.
+        Doner: partner{sid:did}, maxdist, sign."""
+        tol2 = tol * tol
+        dids = list(dst.keys())
+
+        def match(sgn):
+            p = {}; md = 0.0
+            for sid, sp in src.items():
+                pr = rot(sp, sgn); best, bd = None, tol2
+                for did in dids:
+                    q = dst[did]
+                    dx, dy, dz = pr[0] - q[0], pr[1] - q[1], pr[2] - q[2]
+                    d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < bd:
+                        bd = d2; best = did
+                if best is not None:
+                    p[sid] = best
+                    if bd > md:
+                        md = bd
+            return p, math.sqrt(md)
+        pp, dp = match(sa); pn, dn = match(-sa)
+        if len(pn) > len(pp):
+            return pn, dn, -1
+        return pp, dp, 1
+
+    def _graph_ms(self, r, tol, rot, zr, sa):
+        try:
+            M = self.node_coords(r["mo"]); S = self.node_coords(r["so"])
+        except Exception as ex:
+            self.status(u"%s" % ex, ERR); return
+        if len(M) < 1 or len(S) < 1:
+            self.status(u"Master/slave boş (nodal NS? mesh var mı?).", ERR); return
+        partner, maxd, sign = self._pair(M, S, rot, zr, sa, tol)
+        tc = {}
+        for sid in partner.values():
+            tc[sid] = tc.get(sid, 0) + 1
+        multi = set(s for s, c in tc.items() if c > 1); hit = set(partner.values())
+        pts = []; m_free = 0; s_free = 0
+        for mid, mp in M.items():
+            z, rr = zr(mp)
+            pts.append((z, rr, GREEN if mid in partner else RED))
+            if mid not in partner:
+                m_free += 1
+        for sid, sp in S.items():
+            z, rr = zr(sp)
+            if sid in multi:
+                pts.append((z, rr, ORANGE))
+            elif sid in hit:
+                pts.append((z, rr, GREEN))
+            else:
+                pts.append((z, rr, RED)); s_free += 1
+        self.canvas.set(pts)
+        couples = len(partner); ok = (m_free == 0 and s_free == 0 and not multi)
+        head = u"%s + %s  ·  %s  ·  %g°  ·  tol %g" % (r["mn"], r["sn"], r["cs"], r["ang"], tol)
+        res = u"master %d, slave %d  ·  %d çift  ·  eşsiz m:%d s:%d  ·  çoklu:%d" % (
+            len(M), len(S), couples, m_free, s_free, len(multi))
+        extra = u"  ·  gereken tol ≈ %.4g" % maxd if couples else u""
+        if couples and sign < 0:
+            extra += u"  ·  ⚠ ANGLE=-%g" % r["ang"]
+        tail = (u"\n✓ Temiz." + extra if ok else
+                (u"\n⚠ Hiç eşleşme: açı/CS/yüzey?" if couples == 0
+                 else u"\n⚠ Eksik/çoklu eşleşme." + extra))
+        self.lblDiag.Text = head + u"\n" + res + tail
+        self.lblDiag.ForeColor = OK if ok else ERR
+        self.lblLegend.Text = u"● yeşil: eşleşti  ● kırmızı: eşsiz  ● turuncu: çoklu-bağlı slave"
+        self.status(u"Önizleme tamam (%d/%d master)." % (couples, len(M)), OK if ok else WARN)
+
+    def _graph_multi(self, r, tol, rot, zr, sa):
+        all_pts = []; tot = free = multi = couples = 0; bad = []; n_neg = n_pos = 0
+        for name, nsobj in r["ns"]:
+            try:
+                coords = self.node_coords(nsobj)
+            except Exception as ex:
+                self.status(u"%s: %s" % (name, ex), ERR); return
+            if len(coords) < 2:
+                bad.append(name + u"(boş)"); continue
+            partner, maxd, sign = self._pair(coords, coords, rot, zr, sa, tol)
+            tc = {}
+            for t in partner.values():
+                tc[t] = tc.get(t, 0) + 1
+            mset = set(t for t, c in tc.items() if c > 1)
+            src = set(partner.keys()); tgt = set(partner.values())
+            nf = nm = 0
+            for i in coords:
+                z, rr = zr(coords[i])
+                if (i not in src) and (i not in tgt):
+                    all_pts.append((z, rr, RED)); nf += 1
+                elif i in mset:
+                    all_pts.append((z, rr, ORANGE)); nm += 1
+                else:
+                    all_pts.append((z, rr, GREEN))
+            tot += len(coords); free += nf; multi += nm; couples += len(partner)
+            if len(partner):
+                if sign < 0:
+                    n_neg += 1
+                else:
+                    n_pos += 1
+            if nf or nm:
+                bad.append(name)
+        if not all_pts:
+            self.status(u"Çizilecek düğüm yok.", ERR); return
+        self.canvas.set(all_pts)
+        ok = (free == 0 and multi == 0)
+        head = u"%d bölge  ·  %s  ·  %g°  ·  tol %g" % (len(r["ns"]), r["cs"], r["ang"], tol)
+        res = u"%d düğüm  ·  %d çift  ·  eşsiz:%d  ·  çoklu:%d" % (tot, couples, free, multi)
+        if couples == 0:
+            tail = u"\n⚠ Hiç eşleşme: her NS tek yüzey olabilir ya da açı/CS yanlış."
+        elif n_neg > n_pos:
+            tail = u"\n⚠ Eşleşme -açı yönünde: ANGLE=-%g." % r["ang"]
+        elif not ok:
+            tail = u"\n⚠ Sorunlu bölge: " + u", ".join(bad)
+        else:
+            tail = u"\n✓ Temiz: her bölgede her düğüm tam 1 eş."
+        self.lblDiag.Text = head + u"\n" + res + tail
+        self.lblDiag.ForeColor = OK if ok else ERR
+        self.lblLegend.Text = u"● yeşil: temiz  ● kırmızı: eşsiz  ● turuncu: çoklu-bağlı"
+        self.status(u"Önizleme tamam (%d/%d)." % (tot - free, tot), OK if ok else WARN)
+
+
+_form = CoupleForm()
+_form.Show()
